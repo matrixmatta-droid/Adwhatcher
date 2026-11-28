@@ -85,6 +85,7 @@ class AdWatcherService : NotificationListenerService() {
             return
         }
         if (!isAd(md)) {
+            consecutive = 0        // è arrivato un brano vero: il riavvio è servito
             unmuteIfNeeded()
             return
         }
@@ -151,7 +152,7 @@ class AdWatcherService : NotificationListenerService() {
                     EventLog.add("Spotify chiuso con arresto forzato")
                     launchSpotify()
                 } else {
-                    finishRestart()
+                    finishRestart(ok = false)
                 }
             }
             return
@@ -209,8 +210,9 @@ class AdWatcherService : NotificationListenerService() {
         }
     }
 
-    private fun finishRestart() {
-        lastActionAt = System.currentTimeMillis()
+    private fun finishRestart(ok: Boolean = true) {
+        // dopo un fallimento si può riprovare dopo 3 s invece di 15
+        lastActionAt = System.currentTimeMillis() - if (ok) 0L else COOLDOWN_MS - 3_000L
         pending = false
     }
 }

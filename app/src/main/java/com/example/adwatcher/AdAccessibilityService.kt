@@ -60,12 +60,30 @@ class AdAccessibilityService : AccessibilityService() {
             return
         }
         handler.postDelayed(timeout, 8000)
+        handler.postDelayed(poll, 300)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (stage == 0 || stage == 3) return
         eventCount++
-        val root = rootInActiveWindow ?: return
+        step()
+    }
+
+    /** Controlla ogni 250 ms, senza dipendere solo dagli eventi. */
+    private val poll = object : Runnable {
+        override fun run() {
+            if (stage == 0 || stage == 3) return
+            step()
+            handler.postDelayed(this, 250)
+        }
+    }
+
+    private fun settingsRoot(): AccessibilityNodeInfo? =
+        rootInActiveWindow ?: windows.firstOrNull { it.root?.packageName == "com.android.settings" }?.root
+
+    private fun step() {
+        val root = settingsRoot() ?: return
+        if (root.packageName?.toString() != "com.android.settings") return
         if (stage == 1) {
             val n = find(root, FORCE_IDS, FORCE_LABELS) ?: return
             if (!n.isEnabled) {            // Spotify non è in esecuzione: niente da chiudere
@@ -131,6 +149,7 @@ class AdAccessibilityService : AccessibilityService() {
 
     private fun endFlow(ok: Boolean) {
         handler.removeCallbacks(timeout)
+        handler.removeCallbacks(poll)
         val cb = callback
         callback = null
         stage = 0
