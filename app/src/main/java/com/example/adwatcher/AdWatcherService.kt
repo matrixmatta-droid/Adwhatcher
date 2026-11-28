@@ -9,6 +9,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.service.notification.NotificationListenerService
 import android.view.KeyEvent
 
@@ -28,6 +29,7 @@ class AdWatcherService : NotificationListenerService() {
     private var pending = false
     private var consecutive = 0
     private var muted = false
+    private var wl: PowerManager.WakeLock? = null
     private var lastLoggedId: String? = null
 
     private val listenerComponent by lazy { ComponentName(this, AdWatcherService::class.java) }
@@ -139,7 +141,12 @@ class AdWatcherService : NotificationListenerService() {
         }
 
         pending = true
-        EventLog.add("Pubblicità rilevata, riavvio tra ${prefs.delayMs} ms")
+        val pm = getSystemService(PowerManager::class.java)
+        wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "adwatcher:restart").apply { acquire(20_000L) }
+        EventLog.add(
+            "Pubblicità rilevata (schermo ${if (pm.isInteractive) "acceso" else "spento"}), " +
+                "riavvio tra ${prefs.delayMs} ms"
+        )
         handler.postDelayed({ restartSpotify() }, prefs.delayMs)
     }
 
@@ -288,5 +295,7 @@ class AdWatcherService : NotificationListenerService() {
         // dopo un fallimento si può riprovare dopo 3 s invece di 15
         lastActionAt = System.currentTimeMillis() - if (ok) 0L else COOLDOWN_MS - 3_000L
         pending = false
+        wl?.let { if (it.isHeld) it.release() }
+        wl = null
     }
 }

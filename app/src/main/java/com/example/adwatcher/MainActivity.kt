@@ -3,6 +3,8 @@ package com.example.adwatcher
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -23,6 +25,11 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
         setContent { MaterialTheme { Surface { MainScreen() } } }
     }
 }
@@ -66,6 +73,7 @@ fun MainScreen() {
         overlayOk = Settings.canDrawOverlays(ctx)
         accOk = accessibilityOn(ctx)
         shz = shizukuStatus(ctx)
+        if (prefs.enabled) KeepAliveService.start(ctx) else KeepAliveService.stop(ctx)
         enabled = prefs.enabled   // il servizio può averlo spento da solo (anti-loop)
     }
 
@@ -139,6 +147,7 @@ fun MainScreen() {
             Text("Monitoraggio ON/OFF", Modifier.weight(1f))
             Switch(checked = enabled, onCheckedChange = {
                 enabled = it; prefs.enabled = it
+                if (it) KeepAliveService.start(ctx) else KeepAliveService.stop(ctx)
                 EventLog.add(if (it) "Monitoraggio attivato" else "Monitoraggio disattivato")
             })
         }
