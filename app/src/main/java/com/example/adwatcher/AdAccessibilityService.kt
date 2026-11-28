@@ -2,10 +2,14 @@ package com.example.adwatcher
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 
@@ -28,16 +32,52 @@ class AdAccessibilityService : AccessibilityService() {
     private var stage = 0            // 0 inattivo, 1 cerco "Forza arresto", 2 cerco conferma, 3 fatto
     private var confirmNotBefore = 0L
     private var eventCount = 0
+    private var foundLogged = false
+    private var overlay: View? = null
     private var callback: ((Boolean) -> Unit)? = null
     private val timeout = Runnable { fail() }
 
     override fun onServiceConnected() {
         instance = this
         EventLog.add("Accessibilità connessa")
+        addOverlay()
+    }
+
+    /** Finestra invisibile da 1 px: l'app risulta sempre "visibile" e Android non blocca l'avvio di Info app. */
+    private fun addOverlay() {
+        if (overlay != null) return
+        try {
+            val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+            val type = if (Settings.canDrawOverlays(this))
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            else
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+            val lp = WindowManager.LayoutParams(
+                1, 1, type,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT
+            )
+            lp.gravity = Gravity.TOP or Gravity.START
+            val v = View(this)
+            wm.addView(v, lp)
+            overlay = v
+            EventLog.add("Finestra di servizio attiva (${if (type == WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY) "overlay" else "accessibilità"})")
+        } catch (e: Exception) {
+            EventLog.add("Finestra di servizio non creata: ${e.message}")
+        }
+    }
+
+    private fun removeOverlay() {
+        overlay?.let {
+            try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } catch (_: Exception) {}
+        }
+        overlay = null
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
+        removeOverlay()
         return super.onUnbind(intent)
     }
 
@@ -47,6 +87,7 @@ class AdAccessibilityService : AccessibilityService() {
         if (stage != 0) { done(false); return }
         stage = 1
         eventCount = 0
+        foundLogged = false
         callback = done
         try {
             startActivity(
@@ -78,12 +119,19 @@ class AdAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun settingsRoot(): AccessibilityNodeInfo? =
-        rootInActiveWindow ?: windows.firstOrNull { it.root?.packageName == "com.android.settings" }?.root
+    private fun settingsRoot(): AccessibilityNodeInfo? {
+        val active = rootInActiveWindow
+        if (active?.packageName?.toString() == "com.android.settings") return active
+        return windows.firstOrNull { it.root?.packageName?.toString() == "com.android.settings" }?.root
+    }
 
     private fun step() {
         val root = settingsRoot() ?: return
         if (root.packageName?.toString() != "com.android.settings") return
+        if (!foundLogged) {
+            foundLogged = true
+            EventLog.add("Info app visibile")
+        }
         if (stage == 1) {
             val n = find(root, FORCE_IDS, FORCE_LABELS) ?: return
             if (!n.isEnabled) {            // Spotify non è in esecuzione: niente da chiudere
@@ -139,8 +187,9 @@ class AdAccessibilityService : AccessibilityService() {
     private fun fail() {
         val root = rootInActiveWindow
         val seen = collect(root).distinct().take(15).joinToString(" | ")
+        val wins = windows.joinToString(",") { it.root?.packageName?.toString() ?: "?" }
         EventLog.add(
-            "Arresto forzato fallito (stage=$stage, finestra=${root?.packageName ?: "nessuna"}, " +
+            "Arresto forzato fallito (stage=$stage, finestra=${root?.packageName ?: "nessuna"}, finestre=[$wins], " +
                 "eventi Impostazioni=$eventCount). Testi: $seen"
         )
         performGlobalAction(GLOBAL_ACTION_BACK)
