@@ -12,8 +12,16 @@ android {
         applicationId = "com.example.adwatcher"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.2"
+    }
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("adwatcher.keystore")
+            storePassword = "adwatcher123"
+            keyAlias = "adwatcher"
+            keyPassword = "adwatcher123"
+        }
     }
     buildTypes {
         release { isMinifyEnabled = false }
