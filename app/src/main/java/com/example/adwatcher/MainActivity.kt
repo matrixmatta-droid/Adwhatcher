@@ -30,6 +30,18 @@ class MainActivity : ComponentActivity() {
 private fun listenerOn(ctx: Context) =
     NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
 
+private fun shizukuStatus(ctx: Context): String {
+    val installed = try {
+        ctx.packageManager.getPackageInfo("moe.shizuku.privileged.api", 0); true
+    } catch (_: Exception) { false }
+    return when {
+        !installed -> "non installato"
+        !ShizukuHelper.running() -> "installato ma non attivo"
+        !ShizukuHelper.granted() -> "attivo, manca l'autorizzazione"
+        else -> "pronto ✅"
+    }
+}
+
 private fun accessibilityOn(ctx: Context): Boolean {
     val s = Settings.Secure.getString(
         ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
@@ -46,12 +58,14 @@ fun MainScreen() {
     var listenerOk by remember { mutableStateOf(listenerOn(ctx)) }
     var overlayOk by remember { mutableStateOf(Settings.canDrawOverlays(ctx)) }
     var accOk by remember { mutableStateOf(accessibilityOn(ctx)) }
+    var shz by remember { mutableStateOf(shizukuStatus(ctx)) }
     val log by EventLog.lines.collectAsState()
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         listenerOk = listenerOn(ctx)
         overlayOk = Settings.canDrawOverlays(ctx)
         accOk = accessibilityOn(ctx)
+        shz = shizukuStatus(ctx)
         enabled = prefs.enabled   // il servizio può averlo spento da solo (anti-loop)
     }
 
@@ -85,13 +99,26 @@ fun MainScreen() {
             )
         }
 
-        if (mode != Mode.MUTE && !overlayOk) {
+        if ((mode == Mode.RESTART || mode == Mode.FORCE_STOP) && !overlayOk) {
             Button(onClick = {
                 ctx.startActivity(
                     Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:${ctx.packageName}"))
                 )
             }) { Text("Concedi 'Mostra sopra altre app'") }
+        }
+
+        if (mode == Mode.SHIZUKU) {
+            Text("Shizuku: $shz", style = MaterialTheme.typography.titleSmall)
+            if (shz != "pronto ✅") {
+                Button(onClick = {
+                    ctx.packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                        ?.let { ctx.startActivity(it) }
+                }) { Text("Apri Shizuku") }
+                OutlinedButton(onClick = { ShizukuHelper.requestPermission() }) {
+                    Text("Autorizza Ad Watcher")
+                }
+            }
         }
 
         if (mode == Mode.FORCE_STOP && !accOk) {
@@ -118,6 +145,7 @@ fun MainScreen() {
 
         Text("Modalità", style = MaterialTheme.typography.titleSmall)
         listOf(
+            Mode.SHIZUKU to "Shizuku (anche a schermo bloccato)",
             Mode.FORCE_STOP to "Arresto forzato (come a mano)",
             Mode.RESTART to "Riavvio semplice",
             Mode.MUTE to "Muta l'audio"
@@ -133,7 +161,7 @@ fun MainScreen() {
             Slider(
                 value = delayMs, onValueChange = { delayMs = it },
                 onValueChangeFinished = { prefs.delayMs = delayMs.toLong() },
-                valueRange = 200f..3000f
+                valueRange = 0f..3000f
             )
         }
 

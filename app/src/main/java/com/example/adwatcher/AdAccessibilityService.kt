@@ -33,6 +33,8 @@ class AdAccessibilityService : AccessibilityService() {
     private var confirmNotBefore = 0L
     private var eventCount = 0
     private var foundLogged = false
+    private var retryCount = 0
+    private var clickedAt = 0L
     private var overlay: View? = null
     private var callback: ((Boolean) -> Unit)? = null
     private val timeout = Runnable { fail() }
@@ -83,25 +85,43 @@ class AdAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {}
 
+    private fun launchInfoApp(): Boolean = try {
+        startActivity(
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$SPOTIFY_PKG"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        true
+    } catch (e: Exception) {
+        EventLog.add("Impossibile aprire Info app: ${e.message}")
+        false
+    }
+
+    /** Se Info app non è visibile dopo 1,8 s, ripete l'apertura (fino a 3 volte). */
+    private val retry = object : Runnable {
+        override fun run() {
+            if (stage != 1 || foundLogged) return
+            retryCount++
+            EventLog.add("Info app non visibile: nuovo tentativo $retryCount")
+            launchInfoApp()
+            if (retryCount < 3) handler.postDelayed(this, 1000)
+        }
+    }
+
     fun forceStopSpotify(done: (Boolean) -> Unit) {
         if (stage != 0) { done(false); return }
         stage = 1
         eventCount = 0
         foundLogged = false
         callback = done
-        try {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$SPOTIFY_PKG"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            )
-            EventLog.add("Richiesta apertura Info app inviata")
-        } catch (e: Exception) {
-            EventLog.add("Impossibile aprire Info app: ${e.message}")
+        if (!launchInfoApp()) {
             endFlow(false)
             return
         }
+        EventLog.add("Richiesta apertura Info app inviata")
+        retryCount = 0
+        handler.postDelayed(retry, 1200)
         handler.postDelayed(timeout, 8000)
-        handler.postDelayed(poll, 300)
+        handler.postDelayed(poll, 100)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -115,7 +135,7 @@ class AdAccessibilityService : AccessibilityService() {
         override fun run() {
             if (stage == 0 || stage == 3) return
             step()
-            handler.postDelayed(this, 250)
+            handler.postDelayed(this, 80)
         }
     }
 
@@ -142,13 +162,18 @@ class AdAccessibilityService : AccessibilityService() {
             n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             EventLog.add("Cliccato 'Forza arresto'")
             stage = 2
-            confirmNotBefore = System.currentTimeMillis() + 500   // aspetta che compaia il dialogo
+            clickedAt = System.currentTimeMillis()
+            confirmNotBefore = clickedAt + 100
         } else if (stage == 2 && System.currentTimeMillis() >= confirmNotBefore) {
+            // clicca la conferma solo quando il dialogo è davvero comparso (o dopo 700 ms in ogni caso)
+            val hasDialog = root.findAccessibilityNodeInfosByViewId("android:id/button1").isNotEmpty() ||
+                search(root, listOf("annulla", "cancel")) != null
+            if (!hasDialog && System.currentTimeMillis() - clickedAt < 700) return
             val n = find(root, CONFIRM_IDS, CONFIRM_LABELS) ?: return
             n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             EventLog.add("Cliccata conferma")
             stage = 3
-            handler.postDelayed({ endFlow(true) }, 700)
+            handler.postDelayed({ endFlow(true) }, 300)
         }
     }
 
@@ -192,13 +217,14 @@ class AdAccessibilityService : AccessibilityService() {
             "Arresto forzato fallito (stage=$stage, finestra=${root?.packageName ?: "nessuna"}, finestre=[$wins], " +
                 "eventi Impostazioni=$eventCount). Testi: $seen"
         )
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (root?.packageName?.toString() == "com.android.settings") performGlobalAction(GLOBAL_ACTION_BACK)
         endFlow(false)
     }
 
     private fun endFlow(ok: Boolean) {
         handler.removeCallbacks(timeout)
         handler.removeCallbacks(poll)
+        handler.removeCallbacks(retry)
         val cb = callback
         callback = null
         stage = 0

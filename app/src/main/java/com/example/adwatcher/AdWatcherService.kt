@@ -6,6 +6,7 @@ import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
@@ -92,6 +93,12 @@ class AdWatcherService : NotificationListenerService() {
         when (prefs.mode) {
             Mode.MUTE -> muteNow()
             Mode.RESTART, Mode.FORCE_STOP -> scheduleRestart()
+            Mode.SHIZUKU -> if (ShizukuHelper.ready()) {
+                scheduleRestart()
+            } else {
+                EventLog.add("Shizuku non pronto: uso la modalità muta")
+                muteNow()
+            }
         }
     }
 
@@ -139,7 +146,59 @@ class AdWatcherService : NotificationListenerService() {
     private fun freshSpotifyController(): MediaController? =
         msm?.getActiveSessions(listenerComponent)?.firstOrNull { it.packageName == SPOTIFY }
 
+    private fun restartViaShizuku() {
+        val comp = packageManager.getLaunchIntentForPackage(SPOTIFY)?.component?.flattenToShortString()
+        Thread {
+            val cmd = "am force-stop $SPOTIFY" + if (comp != null) "; am start -n '$comp'" else ""
+            val ok = ShizukuHelper.run(cmd)
+            handler.post {
+                if (ok) {
+                    EventLog.add("Spotify chiuso e riavviato (Shizuku)")
+                    resumePlayback(attempt = 1)
+                } else {
+                    EventLog.add("Shizuku: comando fallito")
+                    finishRestart(ok = false)
+                }
+            }
+        }.start()
+    }
+
+    private var browser: android.media.browse.MediaBrowser? = null
+
+    /** Ultima risorsa: si collega al servizio media di Spotify, che ne avvia il processo e crea la sessione. */
+    private fun wakeViaBrowser() {
+        try {
+            val svc = packageManager.queryIntentServices(
+                Intent(android.service.media.MediaBrowserService.SERVICE_INTERFACE).setPackage(SPOTIFY), 0
+            ).firstOrNull()?.serviceInfo
+            if (svc == null) {
+                EventLog.add("Servizio media di Spotify non trovato")
+                return
+            }
+            browser?.disconnect()
+            val b = android.media.browse.MediaBrowser(
+                this, ComponentName(svc.packageName, svc.name),
+                object : android.media.browse.MediaBrowser.ConnectionCallback() {
+                    override fun onConnected() {
+                        EventLog.add("Collegato al servizio media di Spotify")
+                        browser?.sessionToken?.let {
+                            MediaController(this@AdWatcherService, it).transportControls.play()
+                        }
+                    }
+                }, null
+            )
+            browser = b
+            b.connect()
+        } catch (e: Exception) {
+            EventLog.add("Errore MediaBrowser: ${e.message}")
+        }
+    }
+
     private fun restartSpotify() {
+        if (prefs.mode == Mode.SHIZUKU) {
+            restartViaShizuku()
+            return
+        }
         if (prefs.mode == Mode.FORCE_STOP) {
             val acc = AdAccessibilityService.instance
             if (acc == null) {
@@ -184,7 +243,7 @@ class AdWatcherService : NotificationListenerService() {
         resumePlayback(attempt = 1)
     }
 
-    /** Riprova fino a 8 volte (ogni 1 s) a trovare la nuova sessione e a premere play. */
+    /** Cerca la nuova sessione ogni 300 ms (max ~8 s), preme play e verifica che parta davvero. */
     private fun resumePlayback(attempt: Int) {
         handler.postDelayed({
             val fresh = freshSpotifyController()
@@ -192,15 +251,30 @@ class AdWatcherService : NotificationListenerService() {
                 attach(listOf(fresh))
                 fresh.transportControls.play()
                 EventLog.add("Play inviato (tentativo $attempt)")
-                finishRestart()
-            } else if (attempt < 8) {
+                verifyPlaying(fresh, 1)
+            } else if (attempt < 26) {
+                if (attempt == 8 && prefs.mode == Mode.SHIZUKU) wakeViaBrowser()
                 resumePlayback(attempt + 1)
             } else {
                 sendPlayKey()
                 EventLog.add("Nessuna sessione trovata: inviato tasto play")
                 finishRestart()
             }
-        }, 1000)
+        }, if (attempt == 1) 400L else 300L)
+    }
+
+    /** Se Spotify non sta riproducendo dopo 800 ms, rimanda play (max 4 volte). */
+    private fun verifyPlaying(c: MediaController, n: Int) {
+        handler.postDelayed({
+            val st = c.playbackState?.state
+            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING || n >= 4) {
+                finishRestart()
+            } else {
+                c.transportControls.play()
+                EventLog.add("Play rinviato ($n)")
+                verifyPlaying(c, n + 1)
+            }
+        }, 800)
     }
 
     private fun sendPlayKey() {
