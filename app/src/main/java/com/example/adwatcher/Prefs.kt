@@ -2,7 +2,7 @@ package com.example.adwatcher
 
 import android.content.Context
 
-enum class Mode { RESTART, MUTE }
+enum class Mode { RESTART, MUTE, FORCE_STOP }
 
 class Prefs(ctx: Context) {
     private val sp = ctx.getSharedPreferences("prefs", Context.MODE_PRIVATE)

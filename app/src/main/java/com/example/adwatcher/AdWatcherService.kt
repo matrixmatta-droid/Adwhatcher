@@ -9,6 +9,7 @@ import android.media.session.MediaSessionManager
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
+import android.view.KeyEvent
 
 private const val SPOTIFY = "com.spotify.music"
 private const val COOLDOWN_MS = 15_000L      // nessuna azione per 15 s dopo un riavvio
@@ -89,7 +90,7 @@ class AdWatcherService : NotificationListenerService() {
         }
         when (prefs.mode) {
             Mode.MUTE -> muteNow()
-            Mode.RESTART -> scheduleRestart()
+            Mode.RESTART, Mode.FORCE_STOP -> scheduleRestart()
         }
     }
 
@@ -138,33 +139,51 @@ class AdWatcherService : NotificationListenerService() {
         msm?.getActiveSessions(listenerComponent)?.firstOrNull { it.packageName == SPOTIFY }
 
     private fun restartSpotify() {
+        if (prefs.mode == Mode.FORCE_STOP) {
+            val acc = AdAccessibilityService.instance
+            if (acc == null) {
+                EventLog.add("Servizio di accessibilità non attivo")
+                finishRestart()
+                return
+            }
+            acc.forceStopSpotify { ok ->
+                if (ok) {
+                    EventLog.add("Spotify chiuso con arresto forzato")
+                    launchSpotify()
+                } else {
+                    finishRestart()
+                }
+            }
+            return
+        }
         try {
             controller?.transportControls?.stop()
         } catch (e: Exception) {
             EventLog.add("Errore chiusura: ${e.message}")
         }
-
-        handler.postDelayed({
-            val intent = packageManager.getLaunchIntentForPackage(SPOTIFY)
-                ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            if (intent == null) {
-                EventLog.add("Spotify non trovato")
-                finishRestart()
-                return@postDelayed
-            }
-            try {
-                startActivity(intent)
-                EventLog.add("Spotify riaperto")
-            } catch (e: Exception) {
-                EventLog.add("Avvio bloccato: ${e.message}")
-                finishRestart()
-                return@postDelayed
-            }
-            resumePlayback(attempt = 1)
-        }, 400)
+        handler.postDelayed({ launchSpotify() }, 400)
     }
 
-    /** Riprova fino a 6 volte (ogni 1 s) a trovare la nuova sessione e a premere play. */
+    private fun launchSpotify() {
+        val intent = packageManager.getLaunchIntentForPackage(SPOTIFY)
+            ?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (intent == null) {
+            EventLog.add("Spotify non trovato")
+            finishRestart()
+            return
+        }
+        try {
+            startActivity(intent)
+            EventLog.add("Spotify riaperto")
+        } catch (e: Exception) {
+            EventLog.add("Avvio bloccato: ${e.message}")
+            finishRestart()
+            return
+        }
+        resumePlayback(attempt = 1)
+    }
+
+    /** Riprova fino a 8 volte (ogni 1 s) a trovare la nuova sessione e a premere play. */
     private fun resumePlayback(attempt: Int) {
         handler.postDelayed({
             val fresh = freshSpotifyController()
@@ -173,13 +192,21 @@ class AdWatcherService : NotificationListenerService() {
                 fresh.transportControls.play()
                 EventLog.add("Play inviato (tentativo $attempt)")
                 finishRestart()
-            } else if (attempt < 6) {
+            } else if (attempt < 8) {
                 resumePlayback(attempt + 1)
             } else {
-                EventLog.add("Nuova sessione Spotify non trovata")
+                sendPlayKey()
+                EventLog.add("Nessuna sessione trovata: inviato tasto play")
                 finishRestart()
             }
         }, 1000)
+    }
+
+    private fun sendPlayKey() {
+        audio?.let {
+            it.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+            it.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+        }
     }
 
     private fun finishRestart() {

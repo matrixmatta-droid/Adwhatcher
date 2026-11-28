@@ -30,6 +30,12 @@ class MainActivity : ComponentActivity() {
 private fun listenerOn(ctx: Context) =
     NotificationManagerCompat.getEnabledListenerPackages(ctx).contains(ctx.packageName)
 
+private fun accessibilityOn(ctx: Context): Boolean {
+    val s = Settings.Secure.getString(
+        ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+    return s.contains(ctx.packageName)
+}
+
 @Composable
 fun MainScreen() {
     val ctx = LocalContext.current
@@ -39,11 +45,13 @@ fun MainScreen() {
     var mode by remember { mutableStateOf(prefs.mode) }
     var listenerOk by remember { mutableStateOf(listenerOn(ctx)) }
     var overlayOk by remember { mutableStateOf(Settings.canDrawOverlays(ctx)) }
+    var accOk by remember { mutableStateOf(accessibilityOn(ctx)) }
     val log by EventLog.lines.collectAsState()
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         listenerOk = listenerOn(ctx)
         overlayOk = Settings.canDrawOverlays(ctx)
+        accOk = accessibilityOn(ctx)
         enabled = prefs.enabled   // il servizio può averlo spento da solo (anti-loop)
     }
 
@@ -77,13 +85,23 @@ fun MainScreen() {
             )
         }
 
-        if (mode == Mode.RESTART && !overlayOk) {
+        if (mode != Mode.MUTE && !overlayOk) {
             Button(onClick = {
                 ctx.startActivity(
                     Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:${ctx.packageName}"))
                 )
             }) { Text("Concedi 'Mostra sopra altre app'") }
+        }
+
+        if (mode == Mode.FORCE_STOP && !accOk) {
+            Button(onClick = {
+                ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }) { Text("Attiva servizio di accessibilità") }
+            Text(
+                "Impostazioni → Accessibilità → App installate → Ad Watcher → ON.",
+                style = MaterialTheme.typography.bodySmall
+            )
         }
 
         OutlinedButton(onClick = {
@@ -99,17 +117,18 @@ fun MainScreen() {
         }
 
         Text("Modalità", style = MaterialTheme.typography.titleSmall)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(selected = mode == Mode.RESTART,
-                onClick = { mode = Mode.RESTART; prefs.mode = Mode.RESTART })
-            Text("Riavvia Spotify")
-            Spacer(Modifier.width(16.dp))
-            RadioButton(selected = mode == Mode.MUTE,
-                onClick = { mode = Mode.MUTE; prefs.mode = Mode.MUTE })
-            Text("Muta l'audio")
+        listOf(
+            Mode.FORCE_STOP to "Arresto forzato (come a mano)",
+            Mode.RESTART to "Riavvio semplice",
+            Mode.MUTE to "Muta l'audio"
+        ).forEach { (m, label) ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = mode == m, onClick = { mode = m; prefs.mode = m })
+                Text(label)
+            }
         }
 
-        if (mode == Mode.RESTART) {
+        if (mode != Mode.MUTE) {
             Text("Ritardo prima del riavvio: ${delayMs.toInt()} ms")
             Slider(
                 value = delayMs, onValueChange = { delayMs = it },
