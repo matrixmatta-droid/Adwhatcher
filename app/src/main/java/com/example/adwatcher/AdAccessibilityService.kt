@@ -41,6 +41,7 @@ class AdAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         instance = this
+        EventLog.init(this)
         EventLog.add("Accessibilità connessa")
         addOverlay()
     }

@@ -8,14 +8,30 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 
 /** Notifica fissa e silenziosa: mantiene il processo di Ad Watcher con priorità alta (niente sospensione). */
 class KeepAliveService : Service() {
 
+    private val handler = Handler(Looper.getMainLooper())
+    private val check = object : Runnable {
+        override fun run() {
+            Alerts.check(this@KeepAliveService)
+            handler.postDelayed(this, 60_000L)
+        }
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
+    override fun onDestroy() {
+        handler.removeCallbacks(check)
+        super.onDestroy()
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        EventLog.init(this)
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel("keepalive", "Ad Watcher attivo", NotificationManager.IMPORTANCE_LOW)
@@ -31,6 +47,8 @@ class KeepAliveService : Service() {
         } else {
             startForeground(1, n)
         }
+        handler.removeCallbacks(check)
+        handler.postDelayed(check, 30_000L)
         return START_STICKY
     }
 

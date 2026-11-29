@@ -30,6 +30,9 @@ class AdWatcherService : NotificationListenerService() {
     private var consecutive = 0
     private var muted = false
     private var wl: PowerManager.WakeLock? = null
+    private var restartStartedAt = 0L
+    private var usedFallback = false
+    private var screenOnAtStart = true
     private var lastLoggedId: String? = null
 
     private val listenerComponent by lazy { ComponentName(this, AdWatcherService::class.java) }
@@ -43,6 +46,8 @@ class AdWatcherService : NotificationListenerService() {
 
     override fun onListenerConnected() {
         prefs = Prefs(this)
+        EventLog.init(this)
+        Stats.init(this)
         audio = getSystemService(AudioManager::class.java)
         msm = getSystemService(MediaSessionManager::class.java)
         msm?.addOnActiveSessionsChangedListener(sessionsListener, listenerComponent)
@@ -110,6 +115,10 @@ class AdWatcherService : NotificationListenerService() {
         try {
             audio?.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0)
             muted = true
+            Stats.record(
+                Stats.Ev(System.currentTimeMillis(), Mode.MUTE.name, false, true, 0L,
+                    getSystemService(PowerManager::class.java).isInteractive, false)
+            )
             EventLog.add("Pubblicità: audio disattivato")
         } catch (e: Exception) {
             EventLog.add("Errore mute: ${e.message}")
@@ -142,6 +151,9 @@ class AdWatcherService : NotificationListenerService() {
 
         pending = true
         val pm = getSystemService(PowerManager::class.java)
+        restartStartedAt = System.currentTimeMillis()
+        usedFallback = false
+        screenOnAtStart = pm.isInteractive
         wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "adwatcher:restart").apply { acquire(20_000L) }
         EventLog.add(
             "Pubblicità rilevata (schermo ${if (pm.isInteractive) "acceso" else "spento"}), " +
@@ -155,12 +167,18 @@ class AdWatcherService : NotificationListenerService() {
 
     private fun restartViaShizuku() {
         val comp = packageManager.getLaunchIntentForPackage(SPOTIFY)?.component?.flattenToShortString()
+        val silent = prefs.silent
         Thread {
-            val cmd = "am force-stop $SPOTIFY" + if (comp != null) "; am start -n '$comp'" else ""
+            val cmd = "am force-stop $SPOTIFY" + if (!silent && comp != null) "; am start -n '$comp'" else ""
             val ok = ShizukuHelper.run(cmd)
             handler.post {
                 if (ok) {
-                    EventLog.add("Spotify chiuso e riavviato (Shizuku)")
+                    if (silent) {
+                        EventLog.add("Spotify chiuso (Shizuku): riavvio silenzioso")
+                        wakeViaBrowser()
+                    } else {
+                        EventLog.add("Spotify chiuso e riavviato (Shizuku)")
+                    }
                     resumePlayback(attempt = 1)
                 } else {
                     EventLog.add("Shizuku: comando fallito")
@@ -168,6 +186,14 @@ class AdWatcherService : NotificationListenerService() {
                 }
             }
         }.start()
+    }
+
+    /** Ultima risorsa del riavvio silenzioso: apre Spotify in primo piano. */
+    private fun startSpotifyForeground() {
+        val comp = packageManager.getLaunchIntentForPackage(SPOTIFY)?.component?.flattenToShortString() ?: return
+        usedFallback = true
+        EventLog.add("Riavvio silenzioso non riuscito: apro Spotify in primo piano")
+        Thread { ShizukuHelper.run("am start -n '$comp'") }.start()
     }
 
     private var browser: android.media.browse.MediaBrowser? = null
@@ -186,6 +212,10 @@ class AdWatcherService : NotificationListenerService() {
             val b = android.media.browse.MediaBrowser(
                 this, ComponentName(svc.packageName, svc.name),
                 object : android.media.browse.MediaBrowser.ConnectionCallback() {
+                    override fun onConnectionFailed() {
+                        EventLog.add("Servizio media di Spotify: connessione rifiutata")
+                    }
+
                     override fun onConnected() {
                         EventLog.add("Collegato al servizio media di Spotify")
                         browser?.sessionToken?.let {
@@ -260,12 +290,18 @@ class AdWatcherService : NotificationListenerService() {
                 EventLog.add("Play inviato (tentativo $attempt)")
                 verifyPlaying(fresh, 1)
             } else if (attempt < 26) {
-                if (attempt == 8 && prefs.mode == Mode.SHIZUKU) wakeViaBrowser()
+                if (prefs.mode == Mode.SHIZUKU) {
+                    if (!prefs.silent && attempt == 8) wakeViaBrowser()
+                    if (prefs.silent && attempt == 4) {
+                        Thread { ShizukuHelper.run("cmd media_session dispatch play") }.start()
+                    }
+                    if (prefs.silent && attempt == (prefs.fallbackMs / 300L).toInt().coerceIn(6, 20)) startSpotifyForeground()
+                }
                 resumePlayback(attempt + 1)
             } else {
                 sendPlayKey()
                 EventLog.add("Nessuna sessione trovata: inviato tasto play")
-                finishRestart()
+                finishRestart(ok = false)
             }
         }, if (attempt == 1) 400L else 300L)
     }
@@ -274,8 +310,9 @@ class AdWatcherService : NotificationListenerService() {
     private fun verifyPlaying(c: MediaController, n: Int) {
         handler.postDelayed({
             val st = c.playbackState?.state
-            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING || n >= 4) {
-                finishRestart()
+            val playing = st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING
+            if (playing || n >= 4) {
+                finishRestart(ok = playing)
             } else {
                 c.transportControls.play()
                 EventLog.add("Play rinviato ($n)")
@@ -295,6 +332,12 @@ class AdWatcherService : NotificationListenerService() {
         // dopo un fallimento si può riprovare dopo 3 s invece di 15
         lastActionAt = System.currentTimeMillis() - if (ok) 0L else COOLDOWN_MS - 3_000L
         pending = false
+        if (restartStartedAt != 0L) {
+            val now = System.currentTimeMillis()
+            Stats.record(Stats.Ev(now, prefs.mode.name, prefs.silent, ok, now - restartStartedAt, screenOnAtStart, usedFallback))
+            restartStartedAt = 0L
+            Tuner.apply(this)
+        }
         wl?.let { if (it.isHeld) it.release() }
         wl = null
     }
